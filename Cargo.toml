@@ -1,93 +1,19 @@
-[workspace]
-members = [
-    "aes67-rs-jack-vsc",
-    "aes67-rs-alsa-vsc",
-    "aes67-rs-vsc-io",
-    "aes67-rs",
-    "aes67-rs-vsc-management-agent",
-    "aes67-rs-discovery",
-    "aes67-rs-sdp",
-    "aes67-rs-nmos",
-    "aes67-rs-c",
-    "ptp4l-wrapper",
-    "ptp-management",
-]
-resolver = "3"
+[package]
+name = "ptp-management"
+version = "2.1.3"
+edition = "2024"
+authors = ["Michael Bachmann <mbachmann@bbmsoft.net>"]
+description = "Client for the PTP management interface of linuxptp's ptp4l"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/babymotte/ptp-management-client"
 
-[workspace.dependencies]
-# Workspace-internal crates
-aes67-rs = { version = "2.1.3", path = "aes67-rs" }
-aes67-rs-discovery = { version = "2.1.3", path = "aes67-rs-discovery" }
-aes67-rs-sdp = { version = "2.1.3", path = "aes67-rs-sdp" }
-aes67-rs-nmos = { version = "2.1.3", path = "aes67-rs-nmos" }
-aes67-rs-vsc-management-agent = { version = "2.1.3", path = "aes67-rs-vsc-management-agent" }
-aes67-rs-vsc-io = { version = "2.1.3", path = "aes67-rs-vsc-io" }
-ptp-management = { version = "2.1.3", path = "ptp-management" }
-
-# External dependencies
-axum = { version = "0.8", features = ["http2", "ws", "macros"] }
-axum-server = "0.9"
-clap = { version = "4", features = ["derive", "env"] }
-clock-steering = "0.2"
-dashmap = "6"
-dirs = "7"
-dotenvy = "0.15"
-futures-lite = "2"
-hex = "0.4"
-jack = "0.14"
-gethostname = "1"
-hickory-resolver = "0.26"
-lazy_static = "1"
-libc = "0.2"
-mdns-sd = "0.22"
-miette = "7"
-pin-project-lite = "0.2"
-pnet = "0.35"
-rand = { version = "0.10", default-features = false }
-regex = "1"
-reqwest = "0.13"
-rtp-rs = "0.6"
-safer-ffi = "0.1"
-sap-rs = "1"
-scopeguard = "1"
-sdp = "0.17"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_millis = "0.1"
-serde_yaml = "0.9"
-socket2 = "0.6"
-statime = "0.4"
-statime-linux = "0.4"
-supports-color = "3"
+[dependencies]
 thiserror = "2"
-thread-priority = "3"
-timerfd = "1.6.0"
-timestamped-socket = "0.2"
-tokio = "1"
-tokio-metrics = "0.5"
-tosub = "4"
-tower-http = "0.6"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = "1"
-worterbuch = { version = "1.7.0-rc.21", default-features = false, features = [
-    "sqlite",
-] }
-worterbuch-client = "1.7.0-rc.21"
 
-[patch.crates-io]
-aes67-rs = { path = "./aes67-rs" }
-aes67-rs-vsc-management-agent = { path = "./aes67-rs-vsc-management-agent" }
-aes67-rs-discovery = { path = "./aes67-rs-discovery" }
-aes67-rs-sdp = { path = "./aes67-rs-sdp" }
+[lints.rust]
+unsafe_code = "forbid"
 
-[profile.release]
-lto = "fat"
-codegen-units = 1
-# panic = "abort"
-# strip = true
-# debug = 0
-opt-level = 3
-
-[profile.dev.package.aes67-rs]
-opt-level = 3
+[lints.clippy]
+all = "deny"
+enum_glob_use = "deny"
+unwrap_used = "deny"
