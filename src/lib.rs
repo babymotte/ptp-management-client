@@ -111,7 +111,7 @@ impl Client {
         let pid = std::process::id();
         let counter = CLIENT_COUNTER.fetch_add(1, Ordering::Relaxed);
         // the abstract namespace needs no file system permissions and is cleaned up automatically
-        let name = format!("ptp-management-{pid}-{counter}");
+        let name = format!("ptp-management-client-{pid}-{counter}");
         let addr = SocketAddr::from_abstract_name(name.as_bytes())?;
         let socket = UnixDatagram::bind_addr(&addr)?;
         socket.connect(path.as_ref())?;
@@ -309,6 +309,7 @@ impl Client {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -484,7 +485,7 @@ mod tests {
         assert_eq!(decode_response(&request).unwrap(), None);
     }
 
-    /// Run with `AES67_TEST_PTP4L_SOCKET=/var/run/ptp4lro cargo test -p ptp-management -- --ignored`
+    /// Run with `AES67_TEST_PTP4L_SOCKET=/var/run/ptp4lro cargo test -- --ignored`
     #[test]
     #[ignore = "needs a running ptp4l"]
     fn live_ptp4l() {
