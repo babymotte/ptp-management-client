@@ -1,238 +1,113 @@
-# AES67 VSC
+# ptp-management-client
 
-A virtual sound card for Linux that sends and receives [AES67](https://en.wikipedia.org/wiki/AES67) audio over IP, written in Rust. It exposes a fixed set of audio device channels, 64 inputs and 64 outputs by default, and a routing matrix in the web UI patches the channels of senders and receivers to them. The device is either a JACK client or a regular ALSA card provided by a small kernel module (see [Audio backends](#audio-backends)), so any JACK, PipeWire or ALSA application can play to the network or record from it. Everything is configured and monitored in the web UI.
+[![crates.io](https://img.shields.io/crates/v/ptp-management-client.svg)](https://crates.io/crates/ptp-management-client)
+[![docs.rs](https://docs.rs/ptp-management-client/badge.svg)](https://docs.rs/ptp-management-client)
+[![CI](https://github.com/babymotte/ptp-management-client/actions/workflows/test.yml/badge.svg)](https://github.com/babymotte/ptp-management-client/actions/workflows/test.yml)
 
-The AES67 implementation itself is a standalone library, `aes67-rs`, that knows nothing about the audio system it is used with. The JACK and ALSA virtual sound cards are applications built on it.
+A Rust client for the PTP (IEEE 1588) management interface of [linuxptp](https://linuxptp.sourceforge.net/)'s `ptp4l`. It talks to `ptp4l` over its Unix domain management socket, the same way `pmc -u` does, and returns typed data sets: the state of the local clock, its offset from the master, the current grandmaster and the state of every port.
 
-> **Status:** under active development, not released yet. Configuration formats and APIs may change without notice. Linux only.
+It was written to monitor the PTP state of network interface hardware clocks (PHCs) in [aes67-rs](https://github.com/babymotte/aes67-vsc), but works for any application that needs to know what `ptp4l` is doing without parsing `pmc` output.
 
 ## Features
 
-- **Senders and receivers**: L16 and L24 audio at 44.1, 48 or 96 kHz, with packet times from 125 µs to 4 ms, any number of channels that fit into a packet.
-- **Live changes**: destinations, sources, names, channel labels, link and RTP offsets and RTCP of running streams change without interrupting them; senders announce the change with a new SDP version. Only the audio format (and a sender's packet time) is locked while a stream runs.
-- **Routing matrix**: senders and receivers are patched to free device channels when they start, and can be repatched in the web UI at any time. Applications connect to the device once and keep their connections while streams come and go.
-- **ST 2022-7 redundancy**: streams can be sent and received on two networks at once. A receiver plays whichever copy of a packet arrives first, so it keeps playing without a gap when one network fails.
-- **Clock sources**:
-  - the PHC (hardware clock) of a network interface, disciplined by [linuxptp](https://linuxptp.sourceforge.net/)'s `ptp4l`, optionally with a second interface's PHC as a fallback. The system clock is never touched.
-  - a built-in PTP client (based on [statime](https://github.com/pendulum-project/statime)), for network interfaces without hardware timestamping.
-  - the system clock, e.g. when it is already synchronized to PTP by other means.
-- **Discovery**: sessions are announced and discovered with SAP. Receivers can be created from a discovered session, from an SDP file on a URL or from pasted SDP content.
-- **NMOS** (ALSA mode): the virtual sound card is an NMOS node with the IS-04 Node API and the IS-05 Connection API, registered with an NMOS registry when there is one, or found by controllers via mDNS without one (see [NMOS](#nmos)).
-- **Robust against network changes**: the sound card starts with network cables unplugged, and streams start working as soon as a link comes up.
-- **Monitoring**: per-stream status in the web UI: link state per network, lost and late packets, packet and network delay, the link offset a receiver actually needs, transmit timing of senders and the state of the PTP clocks. In ALSA mode also how applications use the card (state, period and buffer size, xruns) and how punctual its ticks are.
-- **RTCP** (optional, per stream): senders send sender reports and list the receivers that report back, with their packet loss, jitter and round trip time; receivers report their reception and show when a sender ended its stream (RTCP BYE).
-- **QoS:** sent RTP packets are marked with a configurable DSCP, AF41 (34) by default as AES67 recommends.
-- **C API**: `aes67-rs` can be used from C as a shared library.
+- `GET` requests for the data sets you need to monitor PTP synchronization:
 
-## Repository layout
+  | Data set | Method | Type |
+  |---|---|---|
+  | `DEFAULT_DATA_SET` | `default_data_set()` | `DefaultDataSet` |
+  | `CURRENT_DATA_SET` | `current_data_set()` | `CurrentDataSet` |
+  | `PARENT_DATA_SET` | `parent_data_set()` | `ParentDataSet` |
+  | `TIME_STATUS_NP` | `time_status()` | `TimeStatus` |
+  | `PORT_DATA_SET` (all ports) | `port_data_sets()` | `Vec<PortDataSet>` |
+  | `PORT_PROPERTIES_NP` (all ports) | `port_properties()` | `Vec<PortProperties>` |
 
-| Crate / directory | Purpose |
-|---|---|
-| [`aes67-rs`](aes67-rs) | The core library: senders, receivers, buffers, clocks (PHC, PTP, system), monitoring. Independent of any audio system. |
-| [`aes67-rs-sdp`](aes67-rs-sdp) | Serialization helpers for session descriptions (SDP). |
-| [`aes67-rs-discovery`](aes67-rs-discovery) | Session announcement and discovery (SAP). |
-| [`aes67-rs-nmos`](aes67-rs-nmos) | An NMOS node: IS-04 Node API and registration, IS-05 Connection API (RTP), registry discovery (mDNS and unicast DNS-SD) and mDNS advertisement. Independent of the virtual sound card, which describes itself to it. |
-| [`aes67-rs-vsc-management-agent`](aes67-rs-vsc-management-agent) | Runs a virtual sound card in-process: its REST API, configuration storage and the state the web UI shows. |
-| [`aes67-rs-vsc-web-ui`](aes67-rs-vsc-web-ui) | The web UI (SolidJS). |
-| [`aes67-rs-vsc-io`](aes67-rs-vsc-io) | The audio engine shared by all audio backends: moves audio between the device channels and the streams according to the routing matrix, in the backend's real-time thread. |
-| [`aes67-rs-jack-vsc`](aes67-rs-jack-vsc) | The JACK virtual sound card application: one JACK client whose ports are the device channels. Works with JACK2 and with PipeWire's JACK implementation. |
-| [`aes67-rs-alsa-vsc`](aes67-rs-alsa-vsc) | The ALSA virtual sound card application, which drives the card of the kernel module from the PTP clock, and `aes67vsc-tick-test`, a test tool that drives the card without networking. |
-| [`snd-aes67vsc`](snd-aes67vsc) | The kernel module that provides the ALSA card (C, GPL-2.0). |
-| [`aes67-rs-c`](aes67-rs-c) | C API and headers for `aes67-rs`. |
-| [`ptp-management`](ptp-management) | Client for `ptp4l`'s management interface, used to monitor the PTP state of PHCs. |
-| [`ptp4l-wrapper`](ptp4l-wrapper) | Starts `ptp4l` from Rust (experimental, not used by the application). |
-| [`linuxptp`](linuxptp), [`systemd`](systemd), [`udev`](udev), [`wireplumber`](wireplumber) | Configuration files used by the install scripts. |
+- Detects the PTP domain `ptp4l` runs on (`ptp4l` silently ignores requests for any other domain), or uses a domain you give it.
+- Binds its own socket in the abstract namespace, so it needs no writable directory and leaves no socket files behind.
+- `get_raw()` sends a `GET` for any management ID and returns the raw TLV data, for data sets this crate does not parse. The message encoder and decoder (`encode_get`, `decode_response`) are public too.
+- Errors returned by `ptp4l` are reported with their management error code and name.
+- Small: one dependency (`thiserror`), no unsafe code, no async runtime.
 
 ## Requirements
 
-- Linux
-- Rust (edition 2024, i.e. Rust 1.85 or newer) and Node.js with npm, to build
-- For JACK mode: JACK2, or PipeWire with its JACK support (`pipewire-jack`)
-- For ALSA mode: DKMS and the headers of the running kernel, to build the module (Arch: `dkms linux-headers`, Debian/Ubuntu: `dkms linux-headers-$(uname -r)`)
-- For the PHC clock source: a network interface with hardware timestamping (check with `ethtool -T <interface>`) and linuxptp
+- Linux (the client uses Linux abstract Unix sockets)
+- A running `ptp4l` from linuxptp
+- Rust 1.85 or later (edition 2024)
 
 ## Installation
 
-Each mode has its own install script. Only one mode can be installed at a time: each script stops and disables the other mode's service.
-
-Both scripts use `sudo` for the system-wide parts, which they share ([`install-system.sh`](install-system.sh)):
-
-- adding udev rules that give the `ptp` and `audio` groups access to PHC devices, `/dev/cpu_dma_latency` and `/dev/aes67vsc`, and adding the user to both groups,
-- installing a `ptp4l@<interface>` systemd service and enabling it for every interface with hardware timestamping.
-
-Log out and back in afterwards for the group changes to take effect, then open <http://localhost:43567>.
-
-### Installing JACK mode
-
-[`install.sh`](install.sh) builds the JACK application and the web UI and installs both for the current user:
-
 ```sh
-./install.sh
+cargo add ptp-management-client
 ```
-
-It
-
-- installs the binary to `~/.local/bin`, the web UI to `~/.local/share/aes67-jack-vsc/html` and [`config.yaml`](config.yaml) to `~/.config/aes67-jack-vsc`,
-- grants the binary the capabilities it needs (binding to privileged ports, real-time scheduling, clock and network administration),
-- installs and starts the `aes67-jack-vsc` systemd user service.
-
-### Installing ALSA mode
-
-[`install-alsa.sh`](install-alsa.sh) installs ALSA mode system-wide, so that it runs without anyone logged in:
-
-```sh
-./install-alsa.sh
-```
-
-It
-
-- builds and installs the kernel module with DKMS, which rebuilds it after kernel updates, and loads it (an older version still in use stays loaded until it is unloaded),
-- installs the binary to `/usr/local/bin`, the web UI to `/usr/local/share/aes67-alsa-vsc/html` and [`config.yaml`](config.yaml) to `/etc/aes67-alsa-vsc`, unless a configuration is there already,
-- installs and starts the `aes67-alsa-vsc` system service ([`systemd/aes67-alsa-vsc.service`](systemd/aes67-alsa-vsc.service)). It runs as the `aes67vsc` system user with the capabilities it needs and keeps its data in `/var/lib/aes67-alsa-vsc`,
-- links the [channel groups](#channel-groups)' alias file into `/etc/alsa/conf.d`.
-- if PipeWire is installed, adds a WirePlumber rule ([`wireplumber`](wireplumber)) that gives the card the Pro Audio profile, which passes every channel through as it is (`AUX0` = device channel 1). With other profiles, PipeWire treats the first channels as surround speakers and mixes stereo into the center and rear channels. A profile chosen by hand, e.g. in pavucontrol, still takes precedence. The script restarts WirePlumber for the current user; other users get the rule when they next log in.
-
-[`uninstall-alsa.sh`](uninstall-alsa.sh) removes all of that again, but keeps the configuration, the data and the user; with `--purge` it removes those too.
 
 ## Usage
 
-Everything is configured in the web UI:
+```rust,no_run
+use ptp_management_client::{Client, DEFAULT_RO_SOCKET};
 
-1. **Config**: choose the number of device inputs and outputs, the sample rate, the network interface(s) for audio (a secondary one enables ST 2022-7 redundancy) and the clock source, then start the virtual sound card. In JACK mode the device channels appear as the ports `capture_1` … `capture_N` (audio from the network) and `playback_1` … `playback_M` (audio to the network) of the JACK client `aes67-jack-vsc`; in ALSA mode they are the capture and playback channels of the card `hw:AES67`.
-2. **Senders**: add a sender, set its channel count, bit depth, packet time and destination, and start it. Its channels are patched to the first free block of device outputs.
-3. **Receivers**: add a receiver from a discovered session, from SDP or with a blank configuration, and start it. Its channels are patched to the first free block of device inputs.
-4. **Routing**: shows which stream channel is patched to which device channel; click a crosspoint to change it. A device input takes at most one receiver channel, a sender channel at most one device output; nothing is mixed. Device inputs without a source are silent.
-5. **Clock** and **Overview** show the state of the PTP clock and of all streams.
+fn main() -> ptp_management_client::Result<()> {
+    // connects and discovers the PTP domain ptp4l is running on
+    let mut client = Client::connect(DEFAULT_RO_SOCKET)?;
 
-Senders and receivers that were running are started again with the virtual sound card.
+    let current = client.current_data_set()?;
+    let parent = client.parent_data_set()?;
+    println!(
+        "domain {}: offset {} ns, path delay {} ns, grandmaster {}",
+        client.domain(),
+        current.offset_from_master_ns,
+        current.mean_path_delay_ns,
+        parent.grandmaster_identity,
+    );
 
-### Link offset
+    for port in client.port_data_sets()? {
+        println!("port {}: {:?}", port.port_identity.port_number, port.port_state);
+    }
 
-The link offset of a receiver is the time from when audio was sampled at the sender to when it is played out. It has to cover the sender's latency, the network delay and the receiver's own processing: with JACK, at least twice the JACK period plus the packet delay; in ALSA mode, at least one tick (1 ms by default) plus the packet delay and a margin for ticks that come late, independent of the buffer size applications choose. A receiver's status shows the link offset it actually needed recently, so it can be set just above that.
-
-The other way round, in ALSA mode the card stamps outgoing audio a send delay ahead (one to three ticks, two by default, set on the **Config → VSC** page), so its senders send each packet on time even though a tick hands them a whole tick of audio at once, and even if a tick comes a little late. Devices receiving the VSC's streams therefore only need a link offset for the packet time and the network, whatever the tick; applications see the send delay as playback latency. A sender's transmit delay shows how late its packets actually left.
-
-### Clock source: PHC
-
-In PHC mode the media clock follows the PHC of the audio network interface. `ptp4l` must run on that interface and offer its read-only management socket at `/run/ptp4lro-<interface>`, as the installed `ptp4l@<interface>` service does (see [`systemd/ptp4l@.service`](systemd/ptp4l@.service) and [`linuxptp/ptp4l-aes67-vsc.conf`](linuxptp/ptp4l-aes67-vsc.conf); set `domainNumber` to the PTP domain of the network). With a secondary interface configured, its PHC takes over when the primary one becomes unusable.
-
-## Audio backends
-
-The management agent, the routing matrix and the web UI are the same for every backend; a backend only provides the audio device and calls the audio engine ([`aes67-rs-vsc-io`](aes67-rs-vsc-io)) from its real-time thread once per period. Each backend is its own binary, and only one of them runs at a time.
-
-- **JACK** ([`aes67-rs-jack-vsc`](aes67-rs-jack-vsc)), available now: the device is a JACK client. It runs entirely in userspace and needs no kernel module, so it is the easiest way to get started and works wherever JACK2 or PipeWire run. The media clock follows PTP by adjusting the timestamps of JACK periods ("slewing"), so the JACK graph itself may run from any clock, including a soundcard's.
-- **ALSA** ([`aes67-rs-alsa-vsc`](aes67-rs-alsa-vsc)): the device is a regular ALSA card (`hw:AES67`), provided by a small kernel module that lives in this repository. Applications, PipeWire, PulseAudio and JACK all see an ordinary sound card, with no wrapper or JACK server needed. The kernel module contains no networking and no clock: the virtual sound card process opens `/dev/aes67vsc`, which creates the card, shares the audio ring buffers with it through `mmap`, and advances them in PTP-timed ticks (1 ms by default). Closing the device removes the card again, so a crashed process never leaves a card behind. Because the card's position is derived from the PTP clock rather than counted, the card runs exactly at the network's sample rate and needs no drift compensation; applications see it as a sound card whose clock is PTP. Channel groups configured in the web UI (stereo pairs by default) are offered to applications as ALSA devices of their own, so that several applications can use the card at once.
-
-### ALSA mode
-
-[`install-alsa.sh`](install-alsa.sh) installs everything ALSA mode needs (see [Installing ALSA mode](#installing-alsa-mode)). To run it from the repository instead, build and load the kernel module as described in [`snd-aes67vsc`](snd-aes67vsc), and give the `audio` group access to `/dev/aes67vsc` with [`udev/99-aes67vsc.rules`](udev/99-aes67vsc.rules). Then run `aes67-rs-alsa-vsc` instead of `aes67-rs-jack-vsc`, with the same arguments (see [Development](#development)). Starting the virtual sound card in the web UI creates the card with the configured channels and sample rate; stopping it removes the card.
-
-The card offers 32 bit samples (`S32_LE`), interleaved, at the configured sample rate only, with mmap support. The buffer is always the card's ring (128 ms by default); applications choose the period size, in whole ticks. The card moves on in ticks, so latency between an application and the network is set by the application's period and the tick, not by a server's period. The ticks come from a real-time thread, so give the binary the capability to use real-time scheduling (`CAP_SYS_NICE`) or an `rtprio` limit; without it, ticks may come late under load. If the process stalls for longer than the ring, running streams get an xrun and continue.
-
-The tick (1 ms by default) and the send delay (see [Link offset](#link-offset)) are set on the **Config → VSC** page, which also shows how many ticks came late; they apply when the VSC starts. Late ticks do no harm as long as they are late by less than the send delay minus one tick. How late a machine wakes real-time threads can be measured with `cyclictest` (from `rt-tests`), e.g. `sudo cyclictest -m -p 99 -i 1000 -t -a -d 0 -D 5m -q`: choose a send delay that covers its maximum. The card's name and buffer are set in the `alsa` section of the [configuration file](#configuration-file).
-
-#### Channel groups
-
-`hw:AES67` is one device with all channels, which one application at a time can open. So that several applications can share the card, each group of channels configured on the **Config → Channel groups** page is offered as an ALSA device of its own, e.g. `aes67_out_1_2` for device outputs 1 and 2 or `aes67_in_3` for input 3. `aplay -L` lists them with the groups' names. They accept any sample format, rate and channel count, and any number of applications can use them at once, each its own groups. The default groups are stereo pairs of all channels.
-
-The virtual sound card writes these devices to `alsa-aliases.conf` in its data directory (or to the `aliasFile` of the configuration file). alsa-lib reads it through a link that root creates once. `install-alsa.sh` creates it for the installed service; otherwise the log shows the command:
-
-```sh
-sudo ln -s <data-dir>/alsa-aliases.conf /etc/alsa/conf.d/50-aes67vsc.conf
+    Ok(())
+}
 ```
 
-Changed groups apply to devices that applications open afterwards. While the card is stopped, the file holds only a comment. Never delete the file while the link exists: alsa-lib fails for every application if the link points nowhere.
+If you already know the domain, `Client::connect_with_domain(path, domain)` skips the discovery. Each request waits up to 500 ms for responses by default; change this with `set_timeout()`.
 
-When PipeWire uses the card (e.g. with its "Pro Audio" profile), the group devices cannot open it; split the channels in PipeWire instead.
+### Read-only and read-write sockets
 
-#### NMOS
+`ptp4l` offers two management sockets:
 
-In ALSA mode the virtual sound card can be published as an [AMWA NMOS](https://specs.amwa.tv/nmos/) node, so that broadcast controllers find it and connect its streams. It is switched on and configured on the **Config → NMOS** page; changes apply right away, also while the VSC runs.
-
-- **Registry** (IS-04 registered operation): the node looks for Registration APIs (`_nmos-register._tcp`, `api_proto=http`, `api_auth=false`, `api_ver` with `v1.3`) via mDNS on the chosen interfaces and via unicast DNS-SD in the system's DNS domain and search domains (`/etc/resolv.conf`), or in the **DNS-SD domain** set on the NMOS page. A **Registry URL** set there (e.g. `http://registry.example:8010`) is used instead of discovery. The node registers with the registry of the best (lowest) `pri`, picking at random among equals; it keeps the registration alive with heartbeats every 5 s and registers changes as they happen. When the registry fails, the node moves to the next one, with a heartbeat only if the new one already has its registration. It moves to a registry with a better priority that turns up later. The NMOS page shows the registry in use and all registries found.
-- **Peer-to-peer** when no usable registry is found: the node advertises itself as `_nmos-node._tcp` via mDNS on the chosen interfaces (the audio interfaces by default), and keeps looking for registries, with growing pauses up to a minute. While registered it does not advertise itself.
-- **IS-04 v1.3** Node API at `http://<address>:<web UI port>/x-nmos/node/v1.3/`: one device; for every configured sender a source, a flow and a sender; every configured receiver is a receiver, also while it is stopped. The node's clock is the reference clock the senders announce in their SDP: the PTP grandmaster, or a traceable PTP clock (e.g. with the system clock as the clock source).
-- **IS-05 v1.1** Connection API at `/x-nmos/connection/v1.1/`, for the RTP transport with one leg per audio interface (two for ST 2022-7). Immediate and scheduled activations are supported, single and bulk. Activating a receiver configures it from the staged SDP (`transport_file`) and transport parameters, and starts it (`master_enable: true`) or stops it; its name and link offset are kept. Activating a sender sets its destinations (`auto` keeps the current ones or picks a free multicast address) and starts or stops it. A running stream takes on the new setup without interruption. The exception is a receiver whose new session description has a different audio format (channel count or bit depth): it is restarted, which interrupts its audio briefly. Starting a stream needs the VSC to be running; otherwise the activation fails.
-- Resource ids are derived from a random seed kept in the data directory, so they stay the same across restarts.
-- The [AMWA NMOS Testing Tool](https://github.com/AMWA-TV/nmos-testing) suites IS-04-01 (including registration), IS-05-01 and IS-05-02 pass. Tests of optional features not offered (BCP-002 groups and asset tags, BCP-004 receiver capabilities, IS-04 basic connection management via `/target`) are reported as not implemented.
-
-Limitations: senders send from an ephemeral UDP port, so their `source_port` is reported as 5004, the value IS-05 gives `auto`. VSC receivers only accept packets from their sender, so a receiver needs `source_ip`, from the SDP or the transport parameters. FEC and RTCP transport parameters are not offered. Registries are only used over HTTP without authorization (no BCP-003 / IS-10).
-
-The mDNS responder runs inside the VSC, next to Avahi if that runs too. It announces a host name of its own (`<hostname>-nmos.local`) so the two never claim the same records, and only uses the chosen interfaces. Avahi and the VSC both answer multicast queries, which is how controllers look for nodes.
-
-## Comparison with Merging's RAVENNA ALSA driver
-
-[Merging Technologies' RAVENNA/AES67 ALSA driver](https://bitbucket.org/MergingTechnologies/ravenna-alsa-lkm) is the best-known other way to get AES67 into ALSA on Linux. It is a kernel module (GPLv2, about 20,000 lines of C) controlled by a userspace daemon, the "Butler", which Merging ships as a closed-source x86-64 binary under its own EULA; the open-source [AES67 Linux daemon](https://github.com/bondagit/aes67-linux-daemon) can replace the Butler. The two projects divide the work between kernel and userspace very differently:
-
-| | AES67 VSC (ALSA mode) | Merging RAVENNA ALSA driver |
+| Socket | Default path | Access |
 |---|---|---|
-| RTP send/receive | Userspace (Rust), ordinary UDP sockets | Kernel: a netfilter hook takes RTP packets at `PRE_ROUTING` before the IP stack, and packets are sent from the kernel |
-| PTP | Userspace: `ptp4l` disciplines the network interface's hardware clock (PHC); alternatively a built-in PTP client or the system clock | A PTP slave inside the kernel module, with software timestamps |
-| Audio clock / period timing | Userspace thread, woken by PTP time, drives the card with ticks | `hrtimer` in the kernel |
-| Kernel ↔ userspace interface | A character device: `ioctl`s to create and drive the card, shared `mmap` buffers | Netlink messages between the module and the daemon |
-| Kernel module size | Small: the ALSA card, its buffers and the character device | Large: packet handling, RTP streams and PTP in kernel code |
-| Stream management | Web UI and REST API of the management agent, SAP discovery, NMOS IS-04/IS-05 (registry or peer-to-peer) | Butler web UI, RAVENNA/AES67 sessions, mDNS (RAVENNA) and SAP |
-| Channels | Configurable (64/64 by default), streams patched to channels with a routing matrix | Up to 64 I/O, the public build is limited to 8 I/O without Merging hardware on the network |
-| Formats | L16/L24 at 44.1, 48 and 96 kHz | PCM up to 384 kHz, DSD 64/128/256 (playback) |
-| Redundancy | ST 2022-7 on two networks | ST 2022-7 on two networks (in the kernel module) |
-| Without the kernel module | Runs in userspace with JACK | — |
-| Licence | AGPL-3.0, all components | Kernel module GPLv2; Butler closed source |
+| read-write | `/var/run/ptp4l` (`DEFAULT_RW_SOCKET`) | root only |
+| read-only | `/var/run/ptp4lro` (`DEFAULT_RO_SOCKET`) | everyone |
 
-**Advantages of moving the network and clock into userspace (this project)**
+All `GET` requests work on both, except for some linuxptp specific data sets such as `PORT_PROPERTIES_NP`, which `ptp4l` only answers on the read-write socket. On the read-only socket such a request returns an error for which `Error::is_not_supported()` is true:
 
-- Robustness: a bug in packet parsing, PTP or stream management crashes a process, which can be restarted, instead of the kernel. Packets from the network, which an attacker may control, are never parsed in kernel code.
-- Precise clocks: hardware timestamps of the network interface via `ptp4l` are typically sub-microsecond, where software timestamps in the kernel are subject to interrupt and scheduling jitter.
-- Maintenance: the kernel module is small and only uses the stable parts of the ALSA and character device APIs, so it is easy to keep building against new kernels, and everything else can be developed, tested and debugged like any other program.
-- Flexibility: the same engine works with JACK without any kernel module, and features like redundancy, RTCP and monitoring are written in Rust instead of kernel C.
-- Fully open source, with no channel limit.
-
-**Advantages of Merging's in-kernel design**
-
-- Lower and steadier latency: packets are handled in the kernel's receive path without a context switch, and the period timer is a kernel `hrtimer` that does not depend on a userspace thread being scheduled in time. The VSC needs a real-time thread (and ideally a PREEMPT_RT or low-latency kernel) to keep up its ticks.
-- Fewer copies: audio goes from the packet into the ALSA buffer in one step, while the VSC copies it from the socket into userspace and then into the shared buffer.
-- Wider format support: up to 384 kHz and native DSD, which the VSC does not support.
-- Maturity: years of use in production with Merging's own hardware, and RAVENNA-specific features such as mDNS discovery and RAVENNA sessions.
-
-## Configuration file
-
-[`config.yaml`](config.yaml) only holds what is needed before the web UI is available:
-
-```yaml
-webUi:
-  port: 43567          # port of the web UI and REST API
-  # bindAddress: 0.0.0.0
-telemetry: null        # optional OpenTelemetry export
-alsa:                  # ALSA mode only, all optional
-  cardId: AES67        # the card's ALSA id, as in hw:AES67
-  cardName: AES67 VSC  # the card's name shown to users
-  ringMillis: 128      # the card's buffer
-  # aliasFile: …       # where the channel groups are written, default <data-dir>/alsa-aliases.conf
+```rust,no_run
+# use ptp_management_client::{Client, DEFAULT_RO_SOCKET};
+# let mut client = Client::connect(DEFAULT_RO_SOCKET).unwrap();
+match client.port_properties() {
+    Ok(ports) => println!("{ports:?}"),
+    Err(e) if e.is_not_supported() => println!("not available on this socket"),
+    Err(e) => return Err(e),
+}
+# Ok::<(), ptp_management_client::Error>(())
 ```
 
-The configuration made in the web UI is stored in the data directory given with `--data-dir`.
+The socket paths are set in `ptp4l`'s configuration with `uds_address` and `uds_ro_address`. When running one `ptp4l` instance per network interface, give each instance its own paths, e.g. `/run/ptp4lro-eth0`.
 
-## Development
+### Blocking
 
-Build and run the application from the repository:
+The client is blocking: every request waits for the responses of `ptp4l` or for the timeout. In async code, run it on a dedicated thread or in a blocking task (e.g. `tokio::task::spawn_blocking`). Requests take `&mut self`, so use one `Client` per thread.
+
+## Testing
 
 ```sh
-cargo build -p aes67-rs-jack-vsc   # or -p aes67-rs-alsa-vsc
-(cd aes67-rs-vsc-web-ui && npm install && npm run build)
-
-AES67_VSC_WEBROOT_PATH=aes67-rs-vsc-web-ui/dist \
-  ./target/debug/aes67-rs-jack-vsc --config config.yaml --data-dir data
+cargo test
 ```
 
-The ALSA binary, `aes67-rs-alsa-vsc`, takes the same arguments.
+The unit tests decode responses captured from a real `ptp4l`. An additional test queries a running `ptp4l`; it is ignored by default:
 
-The binary needs the same capabilities as the installed one, see [`debug-jack.sh`](debug-jack.sh) and [`debug-alsa.sh`](debug-alsa.sh). With PipeWire, `pw-jack -p <frames>` runs it with a given period size.
-
-For an embedded target, build the ALSA binary with its Rust target and a matching linker (e.g. `cargo build --release -p aes67-rs-alsa-vsc --target aarch64-unknown-linux-gnu`, with `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc`), and the kernel module against the target's kernel as described in [`snd-aes67vsc`](snd-aes67vsc#cross-building). The web UI is the same for every target.
-
-For working on the web UI, `npm run dev` in [`aes67-rs-vsc-web-ui`](aes67-rs-vsc-web-ui) starts a development server that forwards API requests to a running instance on port 43567.
-
-Before submitting changes, run [`check.sh`](check.sh) (formatting, clippy, tests).
+```sh
+AES67_TEST_PTP4L_SOCKET=/var/run/ptp4lro cargo test -- --ignored
+```
 
 ## License
 
-[GNU Affero General Public License v3.0](LICENSE) or later.
+Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE).
